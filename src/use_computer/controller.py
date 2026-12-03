@@ -8,11 +8,14 @@ server and the CLI can decode them.
 from __future__ import annotations
 
 import base64
+import contextlib
+import inspect
 import io
 import os
+import secrets
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from typing import Any
 
 import gi
@@ -21,7 +24,7 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi
 from PIL import Image
 
-from . import UseComputerError
+from . import UseComputerError, apps
 from .a11y import A11y, FramePos, Node, _iter_showing, flatten, render
 from .geometry import Rect, Screen
 from .keys import MODIFIERS, char_keysym, parse_combo, parse_keys, segment_text
@@ -29,12 +32,33 @@ from .mutter import ControlRevoked, RemoteSession
 from .ocr import find_text, ocr
 
 LEASE_SECONDS = 30.0
+# Longest a waiting op holds the daemon's thread before letting other clients in.
+SLICE = 0.25
+# Stand-alone password prompters (GNOME draws its own prompts inside gnome-shell).
+PROMPT_APPS = {"gcr-prompter", "gcr4-prompter", "polkit-gnome-authentication-agent-1",
+               "ssh-askpass", "pinentry-gnome3", "pinentry-gtk"}
 TERMINAL_APPS = {"kgx", "gnome-terminal-server", "ptyxis", "console", "kitty", "alacritty",
                  "foot", "wezterm-gui", "konsole", "xterm", "tilix", "terminator", "blackbox"}
 
 
 class Busy(UseComputerError):
     pass
+
+
+# An op that waits is a generator: it yields whenever it can let the daemon serve
+# someone else, and returns its result. See daemon.py for why.
+Steps = Generator[None, None, dict[str, Any]]
+
+
+def finish(result: dict[str, Any] | Steps) -> dict[str, Any]:
+    """Run an op result to completion, for callers that cannot interleave."""
+    if not inspect.isgenerator(result):
+        return result  # type: ignore[return-value]
+    while True:
+        try:
+            next(result)
+        except StopIteration as stop:
+            return stop.value
 
 
 def _image_result(img: Image.Image, fmt: str, quality: int, **extra: Any) -> dict[str, Any]:
@@ -61,19 +85,36 @@ class Controller:
         self.revoked = False
         self.owner: str | None = None
         self.owner_seen = 0.0
+        self._secret_targets: dict[str, tuple[Any, Any, bool]] = {}
         self.ops: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             name[3:]: getattr(self, name) for name in dir(self) if name.startswith("op_")
         }
 
     # ---- plumbing ------------------------------------------------------------
 
-    def dispatch(self, op: str, args: dict[str, Any], client: str = "anon") -> dict[str, Any]:
+    def dispatch(self, op: str, args: dict[str, Any],
+                 client: str = "anon") -> dict[str, Any] | Steps:
         fn = self.ops.get(op)
         if fn is None:
             raise UseComputerError(f"unknown operation {op!r}")
         if op not in ("status", "stop", "resume", "windows", "batch"):
             self._claim(client, bool(args.get("takeover")))
-        return fn(args)
+        result = fn(args)
+        if inspect.isgenerator(result):
+            return self._holding_lease(result, client)
+        return result
+
+    def _holding_lease(self, steps: Steps, client: str) -> Steps:
+        # A long wait is still the owner's turn: keep the lease fresh while it runs, or
+        # another agent could take over mid-wait once 30 s have passed.
+        while True:
+            try:
+                next(steps)
+            except StopIteration as stop:
+                return stop.value
+            if self.owner == client:
+                self.owner_seen = time.monotonic()
+            yield
 
     def _claim(self, client: str, takeover: bool) -> None:
         now = time.monotonic()
@@ -326,8 +367,20 @@ class Controller:
             s.pump(0.15)
         delay = float(args.get("delay", 0.004))
         secret = bool(args.get("secret"))
+        field = None
         if secret:
-            self._require_secret_target(bool(args.get("visible")))
+            if args.get("target"):
+                field = self._focus_secret_target(str(args["target"]))
+            else:
+                field = self._secret_field(bool(args.get("visible")))[0]
+        else:
+            prompt = self._system_prompt_focus()
+            if prompt is not None:
+                raise UseComputerError(
+                    f"refusing to type: focus is in {prompt}, which wants the user's password. "
+                    "Your text would go into it as a password attempt. Ask the user to unlock "
+                    "it (use-computer keyring unlock, or a handoff), or dismiss it with Escape")
+        before = self._length(field)
         pasted = False
         for seg in segment_text(text):
             if seg.kind == "keys":
@@ -343,20 +396,38 @@ class Controller:
         s.pump(0.05)
         if secret:
             # Say nothing about the content: not even whether it matched what is in the
-            # field, since a non-password field would then echo it via the a11y tree.
-            return {"done": "typed the secret"}
+            # field, since a non-password field would then echo it via the a11y tree. The
+            # field's length is fair game: it shows whether the keystrokes landed at all
+            # (once they did not, and the old code still said "typed").
+            s.pump(0.1)
+            after = self._length(field)
+            landed = None if before is None or after is None else (
+                True if after == before + len(text) else False if after == before else None)
+            return {"done": "typed the secret", "landed": landed}
         return {"done": f"typed {len(text)} characters" + (" (non-ASCII via clipboard paste)"
                                                           if pasted else ""),
                 "verified": self._verify_typed(text)}
 
-    def _require_secret_target(self, visible: bool) -> None:
-        """Refuse to type a secret unless an app's password field has keyboard focus.
+    def _length(self, acc: Any) -> int | None:
+        if acc is None:
+            return None
+        try:
+            ti = acc.get_text_iface()
+            return None if ti is None else int(Atspi.Text.get_character_count(ti))
+        except Exception:
+            return None
+
+    def _secret_field(self, visible: bool) -> tuple[Any, Any, Any]:
+        """The focused field a secret may go into, as (field, frame, app); else refuse.
 
         Keystrokes go wherever focus is. In a fresh virtual desktop that is often the
         overview's search bar, which would show a password in plain text and search
         for it. A test handoff did exactly that before this check existed.
         """
         allowed = {"password text"} | ({"entry", "text"} if visible else set())
+        prompt = self._system_prompt_focus()
+        if prompt is not None:
+            raise UseComputerError(f"refusing to type a secret: focus is in {prompt}")
         active = self.a11y.active_frame()
         if active is None:
             raise UseComputerError("refusing to type a secret: no application window has focus")
@@ -369,6 +440,123 @@ class Controller:
             raise UseComputerError(
                 f"refusing to type a secret: the focused element is {role or 'nothing'!r}, "
                 f"expected one of {sorted(allowed)}; click the field first")
+        return focused, frame, app
+
+    def op_secret_target(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Remember the focused secret field, so a handoff types into it and nothing else.
+
+        A handoff can take minutes. On 2026-12-03 Chrome's "use a passkey from another
+        device" popup took focus in that time, and the submit-time check (rightly)
+        refused to type into what then had focus. Now the field is remembered when the
+        handoff starts and focus is put back on it before typing.
+        """
+        visible = bool(args.get("visible"))
+        field, frame, app = self._secret_field(visible)
+        token = secrets.token_hex(8)
+        self._secret_targets[token] = (field, frame, visible)
+        while len(self._secret_targets) > 8:
+            self._secret_targets.pop(next(iter(self._secret_targets)))
+        return {"target": token, "role": field.get_role_name(), "app": app.get_name() or "",
+                "window": frame.get_name() or "", "name": field.get_name() or ""}
+
+    def _focus_secret_target(self, token: str) -> Any:
+        """Put focus back on a remembered secret field; return it, or refuse.
+
+        Every attempt is verified by the field's own FOCUSED state, its window's ACTIVE
+        state and the absence of a system prompt, so a secret only ever goes into the
+        field the handoff began on.
+        """
+        got = self._secret_targets.get(token)
+        if got is None:
+            raise UseComputerError("refusing to type a secret: unknown handoff target (the "
+                                   "daemon restarted?); focus the field and start a new handoff")
+        field, frame, _visible = got
+        try:
+            alive = field.get_role_name() is not None
+        except Exception:
+            alive = False
+        if not alive:
+            raise UseComputerError("refusing to type a secret: the field the handoff started on "
+                                   "is gone (the page changed); focus it again and start a "
+                                   "new handoff")
+        s = self.ensure()
+
+        def escape_then_grab() -> None:
+            # Another window (a popup) is in front: dismiss it, then take focus again.
+            if not self._has_state(frame, Atspi.StateType.ACTIVE):
+                self.op_key({"text": "Escape"})
+                s.pump(0.2)
+            self._grab(field)
+
+        steps: list[Callable[[], None]] = [
+            lambda: None, lambda: self._grab(field), escape_then_grab,
+            lambda: self._click_center(field, frame)]
+        for act in steps:
+            act()
+            s.pump(0.25)
+            if self._secret_target_focused(field, frame):
+                return field
+        where = self._active_app()
+        raise UseComputerError(
+            "refusing to type a secret: could not put focus back on the field the handoff "
+            f"started on (the focused window is {where[1] if where else 'none'!r})")
+
+    def _secret_target_focused(self, field: Any, frame: Any) -> bool:
+        return (self._has_state(field, Atspi.StateType.FOCUSED)
+                and self._has_state(frame, Atspi.StateType.ACTIVE)
+                and self._system_prompt_focus() is None)
+
+    @staticmethod
+    def _has_state(acc: Any, state: Any) -> bool:
+        try:
+            st = acc.get_state_set()
+            return bool(st is not None and st.contains(state))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _grab(acc: Any) -> None:
+        with contextlib.suppress(Exception):  # best effort; the caller verifies focus
+            ci = acc.get_component_iface()
+            if ci is not None:
+                Atspi.Component.grab_focus(ci)
+
+    def _click_center(self, acc: Any, frame: Any) -> None:
+        pos = self._frame_pos(frame)
+        if pos.confidence == "unresolved":
+            return
+        rect = self.a11y.rect_of(acc, pos)
+        if rect is None or rect.w <= 0 or rect.h <= 0:
+            return
+        s = self.ensure()
+        x, y = rect.center
+        s.move(x, y)
+        s.pump(0.03)
+        s.button("left", True)
+        s.button("left", False)
+
+    def _system_prompt_focus(self) -> str | None:
+        """Name of a system password prompt holding keyboard focus, if one does.
+
+        On 2026-12-03 Chrome opened behind a GNOME keyring unlock dialog and an agent's
+        typed URL went into the dialog's password field as a wrong password attempt.
+        GNOME draws those prompts (keyring, polkit) inside gnome-shell; gcr-prompter and
+        friends are the stand-alone fallbacks.
+        """
+        for app in self.a11y.apps():
+            try:
+                name = app.get_name() or ""
+            except Exception:
+                continue
+            if name in PROMPT_APPS:
+                n = app.get_child_count() or 0
+                for i in range(min(n, 10)):
+                    f = app.get_child_at_index(i)
+                    if f is not None and self._has_state(f, Atspi.StateType.ACTIVE):
+                        return f"the {name} password prompt"
+            elif name == "gnome-shell" and self.a11y.shell_password_focused(app):
+                return "a GNOME Shell password prompt (keyring or polkit)"
+        return None
 
     def _paste(self, text: str, secret: bool = False) -> None:
         s = self.ensure()
@@ -544,26 +732,129 @@ class Controller:
                 w["positions"] = pos.confidence
         return {"windows": wins}
 
-    def op_open_app(self, args: dict[str, Any]) -> dict[str, Any]:
+    def op_open_app(self, args: dict[str, Any]) -> Steps:
         name = (args.get("name") or "").strip()
         if not name:
             raise UseComputerError("name is required")
+        preset = apps.preset_for(name)
+        if preset is not None:
+            return self._open_preset(name, preset)
+        # Check GNOME's own app index first. Without this, a name with no installed app
+        # behind it ran whatever the overview ranked first: open_app("Firefox") on a box
+        # without Firefox opened Epiphany and reported success (2026-12-03).
+        entry = apps.match(name)
+        return self._open_via_overview(name, entry)
+
+    def _open_via_overview(self, name: str, entry: apps.Entry) -> Steps:
         s = self.ensure()
-        seq = s.frame_seq
-        self.op_key({"text": "super"})
-        # Wait for the overview to actually start appearing before waiting for it to
-        # settle. wait_quiet alone returns immediately when no frames have begun
-        # flowing yet -- which is exactly the case on a freshly started desktop, and
-        # the search text was then typed into nothing.
-        s.wait_change(seq, 3.0)
+        before = self._active_app()
+        had = self._app_windows(entry)
+        # Type only once the shell holds keyboard focus. A frame change alone is not
+        # proof: on 2026-12-03 Chrome repainting counted as "the overview appeared", and
+        # the app name was typed into Chrome's address bar and searched on Google.
+        # Super toggles, and the overview's state can read wrong right after a window
+        # appears (a fresh Chrome claims ACTIVE without focus), so press it at most twice
+        # and type nothing unless the check passes.
+        for _attempt in range(2):
+            if self._overview_open():
+                break
+            seq = s.frame_seq
+            self.op_key({"text": "super"})
+            s.wait_change(seq, 3.0)
+            end = time.monotonic() + 2.5
+            while not self._overview_open() and time.monotonic() < end:
+                s.pump(SLICE)
+                yield
+        if not self._overview_open():
+            raise UseComputerError("the Activities overview did not open (an app still has "
+                                   "focus), so nothing was typed; take a screenshot")
         s.wait_quiet(0.25, 1.5)
-        self.op_type({"text": name})
+        # Search for the entry's own name, so the overview ranks that app first.
+        self.op_type({"text": entry.name})
         s.pump(0.6)
+        yield
         s.wait_quiet(0.25, 2.0)
         self.op_key({"text": "Return"})
-        s.wait_quiet(0.3, 3.0)
-        return {"done": f"searched the Activities overview for {name!r} and pressed Return; "
-                        "take a screenshot to confirm the right window is focused"}
+        result = yield from self._which_opened(entry, before, 6.0, had)
+        return result
+
+    def _open_preset(self, name: str, preset: apps.Preset) -> Steps:
+        before = self._active_app()
+        entry = apps.Entry(preset.name, preset.desktop_id, preset.argv[0], preset.app_names)
+        had = self._app_windows(entry)
+        env = {**os.environ, **preset.env}
+        subprocess.Popen(preset.argv, env=env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+        result = yield from self._which_opened(entry, before, preset.timeout, had)
+        result["launched"] = " ".join(f"{k}={v}" for k, v in preset.env.items()) + " " + \
+            " ".join(preset.argv)
+        return result
+
+    def _overview_open(self) -> bool:
+        """The shell holds keyboard focus: its stage is ACTIVE and no app window is.
+
+        gnome-shell does not mark its search entry FOCUSED, but its "Main stage" goes
+        ACTIVE while the overview (or another shell grab) is up. Measured 2026-12-03.
+        """
+        shell = self.a11y.shell()
+        if shell is None or self.a11y.active_frame() is not None:
+            return False
+        try:
+            n = shell.get_child_count() or 0
+            return any(self._has_state(shell.get_child_at_index(i), Atspi.StateType.ACTIVE)
+                       for i in range(min(n, 10)))
+        except Exception:
+            return False
+
+    def _active_app(self) -> tuple[str, str] | None:
+        active = self.a11y.active_frame()
+        if active is None:
+            return None
+        app, frame = active
+        return (app.get_name() or "", frame.get_name() or "")
+
+    def _app_windows(self, entry: apps.Entry) -> list[str]:
+        return [w["title"] for w in self.a11y.windows() if entry.owns(w["app"])]
+
+    def _which_opened(self, entry: apps.Entry, before: tuple[str, str] | None,
+                      timeout: float, had: list[str] | None = None) -> Steps:
+        """Wait until the entry's app has focus or a new window; say what actually opened.
+
+        A window started without an activation token (a direct launch) can appear without
+        getting focus on Wayland, so a new window of the app counts as opened too.
+        """
+        s = self.ensure()
+        had = list(had or [])
+        end = time.monotonic() + timeout
+        now, new = None, []
+        while time.monotonic() < end:
+            s.pump(SLICE)
+            yield
+            now = self._active_app()
+            if now is not None and entry.owns(now[0]):
+                break
+            new = [t for t in self._app_windows(entry) if t not in had]
+            if new:
+                break
+        out: dict[str, Any] = {"app": entry.name, "desktop_id": entry.desktop_id,
+                               "active": None if now is None else
+                               {"app": now[0], "window": now[1]}}
+        if now is not None and entry.owns(now[0]):
+            out["done"] = f"opened {entry.name}: window {now[1]!r} (app {now[0]!r}) has focus"
+        elif new:
+            out["done"] = (f"opened {entry.name}: new window {new[0]!r}, but it does not have "
+                           "focus; click it before typing")
+        elif now is None:
+            out["done"] = (f"launched {entry.name} ({entry.desktop_id}), but no window of it "
+                           "appeared and nothing has focus; take a screenshot")
+        else:
+            out["done"] = (f"launched {entry.name} ({entry.desktop_id}), but the focused "
+                           f"window belongs to {now[0]!r} ({now[1]!r}) and no window of "
+                           f"{entry.name} appeared (it may expose no accessibility). "
+                           "Take a screenshot")
+        out["was_active"] = None if before is None else {"app": before[0], "window": before[1]}
+        return out
 
     # ---- OCR -----------------------------------------------------------------
 
@@ -607,31 +898,42 @@ class Controller:
 
     # ---- waiting -------------------------------------------------------------
 
-    def op_wait(self, args: dict[str, Any]) -> dict[str, Any]:
+    def op_wait(self, args: dict[str, Any]) -> Steps:
         seconds = min(float(args.get("duration", args.get("seconds", 1))), 30.0)
-        if self.session is not None and self.session.alive:
-            self.session.pump(seconds)
-        else:
-            time.sleep(seconds)
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if self.session is not None and self.session.alive:
+                self.session.pump(min(left, SLICE))
+            else:
+                time.sleep(min(left, SLICE))
+            yield
         return {"done": f"waited {seconds}s"}
 
-    def op_wait_for(self, args: dict[str, Any]) -> dict[str, Any]:
+    def op_wait_for(self, args: dict[str, Any]) -> Steps:
         timeout = min(float(args.get("timeout", 10)), 120.0)
         gone = bool(args.get("gone"))
         text, name, role = args.get("text"), args.get("name"), args.get("role")
-        if args.get("screen_idle"):
-            idle = self.ensure().wait_quiet(float(args.get("quiet", 0.5)), timeout)
-            return {"met": idle}
-        if not (text or name):
+        if not (text or name or args.get("screen_idle")):
             raise UseComputerError("give text (OCR), name (accessibility), or screen_idle")
+        return self._wait_for(args, timeout, gone, text, name, role)
+
+    def _wait_for(self, args: dict[str, Any], timeout: float, gone: bool, text: str | None,
+                  name: str | None, role: str | None) -> Steps:
         s = self.ensure()
         end = time.monotonic() + timeout
+        if args.get("screen_idle"):
+            quiet = float(args.get("quiet", 0.5))
+            while time.monotonic() < end:
+                if s.wait_quiet(quiet, min(SLICE + quiet, end - time.monotonic())):
+                    return {"met": True}
+                yield
+            return {"met": False}
         last_seq = -1
         while True:
             present = False
             if name:
                 present = self._a11y_present(name, role, args.get("scope", "all"))
-            elif s.frame_seq != last_seq:
+            elif text and s.frame_seq != last_seq:
                 last_seq = s.frame_seq
                 present = bool(self._ocr_find(text, args.get("region")))
             if present != gone:
@@ -639,6 +941,7 @@ class Controller:
             if time.monotonic() > end:
                 return {"met": False, "after": timeout}
             s.pump(0.3)
+            yield
 
     def _a11y_present(self, name: str, role: str | None, scope: str) -> bool:
         q = name.casefold()
@@ -689,14 +992,16 @@ class Controller:
                                 stderr=subprocess.DEVNULL)
         return {"done": f"started pid {proc.pid}"}
 
-    def op_batch(self, args: dict[str, Any]) -> dict[str, Any]:
+    def op_batch(self, args: dict[str, Any]) -> Steps:
         actions = args.get("actions") or []
         client = args.get("_client", "anon")
         results = []
         for i, item in enumerate(actions):
             op = item.get("op")
             try:
-                results.append({"op": op, **self.dispatch(op, item.get("args", {}), client)})
+                r = self.dispatch(op, item.get("args", {}), client)
+                done: dict[str, Any] = (yield from r) if inspect.isgenerator(r) else r  # type: ignore[assignment]
+                results.append({"op": op, **done})
             except UseComputerError as exc:
                 results.append({"op": op, "error": str(exc)})
                 return {"results": results, "stopped_at": i}

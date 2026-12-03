@@ -35,9 +35,14 @@ It ships as three things that share one daemon: an MCP server (`use-computer-mcp
   `vd stop`.
 - **An unlocked keyring is readable by every agent driving that desktop.** That is the point
   (apps come up logged in), but `secret-tool` in that desktop's environment reads any secret.
-- Accessibility coverage depends on the app. GTK/GNOME apps and Firefox are good;
-  Chromium/Electron apps expose little unless started with `--force-renderer-accessibility`;
-  games and canvases are pixels only.
+- Accessibility coverage depends on the app. GTK/GNOME apps and Firefox are good; Chrome
+  only when started via `open_app("chrome")` (see below); other Chromium/Electron apps
+  expose little unless started with `--force-renderer-accessibility`; Epiphany exposes no
+  web-page content; games and canvases are pixels only.
+- **One thread per desktop.** Ops from different clients interleave while one waits, but a
+  waiting op holds the thread for one slice at a time: a `wait_for(text=...)` slice is an OCR
+  pass plus 0.3 s, so other clients still wait up to ~2 s (measured 0.6–3.3 s for a handoff
+  submit during a `wait_for`, against 38 s before).
 - Audio transcription is CPU-only here: about real time on long audio, ~15 s minimum per call.
 
 ## What works today
@@ -55,7 +60,8 @@ It ships as three things that share one daemon: an MCP server (`use-computer-mcp
 | `form_input` | EditableText / Value / toggle action, mouse fallback | |
 | OCR | tesseract, 2× upscale, sparse-text mode | ~0.7 s full 1080p screen |
 | Wait for text / element / idle screen | OCR polling, AT-SPI polling, damage-driven frame timing | |
-| Open app | Activities search (Super, type, Enter) | |
+| Open app | the name is resolved with GNOME's own app index first (unknown name = error, nothing opened); then Activities search, typing only once the shell holds focus; reports the app matched and the window that has focus | `open_app("Firefox")` without Firefox: error instead of Epiphany |
+| Chrome that agents can drive | `open_app("chrome")`: AT-SPI env vars, `--force-renderer-accessibility`, `--password-store=basic`, a profile per desktop | page elements visible to `find`; no keyring prompt |
 | Clipboard get/set | Mutter selection API | round-trips Unicode |
 | Listen / transcribe | `pw-record` of the default output's monitor + faster-whisper large-v3-turbo int8 | 62 s speech in 62 s, 2.1 GB RAM |
 | Kill switch | stopping screen sharing from the top bar revokes control until resumed | |
@@ -65,7 +71,10 @@ It ships as three things that share one daemon: an MCP server (`use-computer-mcp
 | Taking over | `watch --control` forwards your mouse, keys and scroll into it | |
 | Headless hosts | works on a box with no desktop session at all | verified on an Arch server at `multi-user.target` |
 | Real keyring in a virtual desktop | locked gnome-keyring-daemon on the desktop's bus; `keyring unlock` serves a page the user types the password into | Chrome in the VD opened Gmail logged in; wrong password leaves `login.keyring` byte-identical |
-| Logins without the agent seeing them | `handoff` (CLI and MCP tool): single-use page with a live screenshot; the text is typed into the focused field | refuses unless an app's password field has focus |
+| Logins without the agent seeing them | `handoff` (CLI and MCP tool): single-use page with a screenshot; the field focused at start is remembered and re-focused before typing | refuses unless that very field has focus; reports whether the keystrokes landed (length only) |
+| Handing control to the user | `handoff --control` / MCP `handoff(mode="control")`: tap to click, a box for non-secret text, Enter/Tab/Backspace/Esc, Done | page 4 KB, screenshot ~26 KB JPEG, tap to click 0.1 s on loopback |
+| Waiting without blocking others | waiting ops (`wait_for`, `wait`, `open_app`, `batch`) yield to other clients between slices | handoff page GET 0.01 s during a 40 s `wait_for` (was 38 s) |
+| No typing into system password prompts | plain `type` refuses while a gnome-shell keyring/polkit prompt or a stand-alone prompter has focus | tested against a real keyring unlock prompt |
 
 ## What does not exist yet
 
@@ -79,6 +88,12 @@ It ships as three things that share one daemon: an MCP server (`use-computer-mcp
 - HTTPS for the secret page (it relies on Tailscale's encryption; `--host` on a plain LAN
   sends the secret in clear).
 - Unlocking keyrings other than `login`.
+- A control handoff that streams video: it is a JPEG every ~1.5 s, enough for a CAPTCHA, not
+  for anything that moves. No drag, scroll or right-click from the page either.
+- Re-focusing a remembered password field that another *application's* window covers. Inside
+  one app (Chrome's passkey popup, a moved focus) it works; when another app is in front,
+  focus cannot be taken back on Wayland and the submit is refused (nothing is typed anywhere;
+  the user sees why and has 4 more tries).
 - Any testing of your real session and a virtual desktop both holding `login.keyring` open.
   On this box no real session runs, so it never came up; elsewhere, prefer one at a time.
 
@@ -173,7 +188,14 @@ over your real `~/.local/share/keyrings`, starting **locked**.
 use-computer keyring unlock --qr     # prints a URL (+ QR); open it on your phone, type the password
 use-computer keyring status          # {"running": true, "locked": false}
 use-computer handoff --prompt "GitHub password for BogdanStamenovic"   # agent focused the field first
+use-computer handoff --control --qr --prompt "Solve the CAPTCHA, then press Done"
 ```
+
+`handoff --control` serves a different page (`controlpage.py`, merged from polikompas-manager's
+`tapview.py`): the screen as a JPEG that refreshes after each load, tap to click, a text box
+for non-secret text, a few keys, and a Done button. Same binding, token and timeout rules as
+below (default 15 min in the MCP tool); it ends on Done, the timeout, or the agent's
+`handoff(action="stop")`, and exits 0 only on Done.
 
 Both commands serve the same page (`secretpage.py`):
 
@@ -181,7 +203,8 @@ Both commands serve the same page (`secretpage.py`):
 |---|---|
 | Bound to | the tailnet IPv4 (`tailscale ip -4`), else 127.0.0.1; `--host` overrides |
 | Access | 192-bit random token in the path; anything else is a bare 404 |
-| Lifetime | one success, 5 failed tries, or `--timeout` (default 600 s), whichever comes first |
+| Lifetime | one success, 5 failed tries, `--timeout` (default 600 s), or the agent's `stop`, whichever comes first |
+| Screenshot | fetched by the browser from `<token>/shot` after the page has rendered: a 1280x720 JPEG at q60, ~26 KB. The page itself is ~2 KB and never waits for a capture |
 | Transport | plain HTTP. Tailnet traffic is WireGuard-encrypted; over a LAN it would not be |
 | Where the secret goes | keyring: gnome-keyring's `UnlockWithMasterPassword` D-Bus call. handoff: `type(secret=True)` into the focused field. Never disk, argv, or logs |
 
@@ -197,9 +220,21 @@ Odd-looking choices, explained:
   app's `password text` element (or a text field, with `--visible`) has focus, wipes the
   clipboard if a non-ASCII paste would leave the secret there, and reports nothing about what
   was typed.
-- **handoff runs under the caller's control lease.** A shell-run handoff from an MCP agent would
-  otherwise be locked out by that agent's own 30 s lease; the MCP tool runs the page inside the
-  MCP server for that reason.
+- **handoff runs under the caller's control lease, on its own connection.** A shell-run
+  handoff from an MCP agent would otherwise be locked out by that agent's own 30 s lease, so
+  the MCP tool runs the page inside the MCP server. But not on the server's shared socket: its
+  lock is held for the whole of every tool call, and on 2026-12-03 that made the page wait for
+  the agent's own 120 s `wait_for`.
+- **The handoff remembers the field at start.** A handoff can take minutes; on 2026-12-03
+  Chrome's "use a passkey from another device" popup took focus meanwhile and the submit was
+  refused. Before typing, focus is put back on the remembered field (accessibility
+  `grab_focus`, then Escape if another window is in front, then a click on the field), and the
+  secret is typed only if that field reports FOCUSED, its window ACTIVE, and no system prompt
+  is up.
+- **Plain `type` refuses while a system password prompt has focus.** On 2026-12-03 Chrome
+  opened behind a keyring unlock dialog and an agent's typed URL went into it as a password
+  attempt.
+
 ### A second person on the same laptop (`seat`)
 
 Plug a TV in, run `use-computer seat`, plug a USB keyboard and mouse in. The TV shows a
@@ -273,6 +308,20 @@ python tests/e2e/harness.py /tmp/h.log &       # GTK4 app that logs every event 
 python tests/e2e/mcp_smoke.py /tmp             # drives the MCP server over stdio
 tests/e2e/headless-stop.sh
 ```
+
+The handoff tests run on a virtual desktop of your own (never one another agent uses), with
+the harness from above launched inside it (`use-computer --desktop NAME batch` with a
+`launch` op) and focused:
+
+```bash
+python tests/e2e/handoff_latency.py NAME 40          # page/POST timings during a 40 s wait_for
+python tests/e2e/handoff_refocus.py NAME /tmp/h.log  # secret goes to the remembered field only
+python tests/e2e/control_handoff.py NAME /tmp/h.log  # tap, type, Done, closed link, stop
+```
+
+They drive the MCP server's tool functions in-process and type only dummy strings.
+`handoff_latency.py` also runs against older code (put its `src` on `PYTHONPATH`), which is
+how the "before" numbers in `docs/development-log.md` were taken.
 
 Read the comments in `headless-shell.sh` before changing it. Running a second shell with the
 real `XDG_RUNTIME_DIR` clobbers the desktop's accessibility bus socket and document portal

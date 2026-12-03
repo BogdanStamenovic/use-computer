@@ -380,6 +380,19 @@ class A11y:
                 return acc
         return None
 
+    def shell_password_focused(self, shell: Atspi.Accessible, max_nodes: int = 2500) -> bool:
+        """Does gnome-shell have a focused password field (a keyring/polkit prompt)?"""
+        for acc in _iter_showing(shell, max_nodes):
+            if _safe(acc.get_role_name) != "password text":
+                continue
+            st = _safe(acc.get_state_set)
+            if st and st.contains(S.FOCUSED):
+                return True
+        return False
+
+    def shell(self) -> Atspi.Accessible | None:
+        return next((a for a in self.apps() if _safe(a.get_name) == "gnome-shell"), None)
+
     def text_of(self, acc: Atspi.Accessible) -> str | None:
         ti = _safe(acc.get_text_iface)
         if ti is None:

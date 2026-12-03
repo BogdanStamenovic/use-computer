@@ -154,3 +154,65 @@ shell started, ScreenCast v4 and RemoteDesktop v1 both answered, gnome-text-edit
 frame captured. Mutter logged `Created gbm renderer for '/dev/dri/renderD128'` and obtained a
 high-priority EGL context, i.e. it rendered on the GPU rather than llvmpipe. The only errors
 were GDM registration failures (`No display available`), which are cosmetic.
+
+## 9. The 2026-12-03 handoff night, and the control handoff
+
+Bogdan tried to type an Instagram password from his iPhone into desktop `polikompas`
+(01:48–02:00Z). Five separate failures; all reproduced or measured on a private desktop
+`ucfix` with `tests/e2e/harness.py`, never on an agent's desktop.
+
+**1. The page queued behind the agent's own wait_for.** Two layers, not one: the daemon ran
+each op to completion on its one thread, *and* the MCP server sent every tool call (the
+handoff page's screenshot and typing included) through one socket under one lock. Measured
+with `tests/e2e/handoff_latency.py` (agent calls `wait_for(timeout=40)`, 1.5 s later starts a
+handoff, then GET + POST):
+
+| | handoff start | page GET | screenshot | POST (type) | wait_for |
+|---|---|---|---|---|---|
+| before (4126ae9), 2 runs | 0.35 s | 38.3 s | inlined in the GET | 37.9 s | 40 s |
+| after, 5 runs | 0.7–2.9 s | 0.01 s | 0.58–2.1 s | 0.88–3.3 s | 40.0–40.4 s, unchanged |
+
+The three options in the brief, judged on that measurement: *slices* (chosen) bring the page
+to one OCR pass of latency and leave the wait intact; *handoff ops jumping the queue* has no
+queue to jump on a single thread (it needs the same interleaving underneath); *refusing
+blocking ops while a handoff is pending* would also give ~0 latency but breaks the agent's
+legitimate wait and needs the daemon to know about handoffs that live in another process.
+Waiting ops are now generators that yield every slice (`SLICE = 0.25 s` plus whatever one
+OCR or a11y check costs); the daemon resumes them round-robin and serves other connections in
+between. Ops on one connection still run in order. The handoff got its own connection, and
+the page renders without a screenshot, which the browser fetches from `<token>/shot`.
+The old page inlined the screenshot as a base64 JPEG at q82 (page ~56 KB here, more for a busy
+screen); now the page is ~2 KB and the separate JPEG at q60 ~26 KB. Side finding: in one before-run the old POST said "typed" and nothing reached
+the field; secret typing now reports `landed` from the field's length (never its content).
+
+**2. `open_app("Firefox")` opened Epiphany.** `Gio.DesktopAppInfo.search("Firefox")` returns
+`[]` on this box; the overview's first result was Epiphany's "search the web" provider. Names
+are now resolved against that index first. While testing, a second flaw showed: Super did not
+open the overview (a fresh Chrome window had just appeared), the frame-change wait passed on
+Chrome's repaint, and "Settings" went into Chrome's address bar as a Google search. gnome-shell
+never marks its search entry FOCUSED over AT-SPI, but its `Main stage` frame goes ACTIVE (and
+no app frame is) while the overview is up; open_app now types only in that state, pressing
+Super at most twice.
+
+**3. Chrome** needs `ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1`,
+`--force-renderer-accessibility`, `--password-store=basic`, no `--ozone-platform=x11`. Testing
+the preset found a fourth requirement: a profile per desktop. With the default profile the
+launch was forwarded to a Chrome another agent (polikompas-legal) had running on the default
+profile on its own desktop. Its window was not mine after all (both owners checked), but the
+forwarding is real. Chrome's windows also appear *without focus* on a virtual desktop (direct
+launch, no activation token), so open_app counts a new window of the app as opened and says
+it lacks focus.
+
+**4. The passkey popup.** Handled by remembering the field (`secret_target` op) at start.
+Tested: focus moved to another field of the same window → the secret landed in the password
+field (12 chars), the other field untouched. Another app's window in front → refused, nothing
+typed anywhere (`find` for the dummy string: no hit). The second case is the honest limit.
+
+**5. Keyring prompt.** Reproduced with a real unlock prompt (Secret Service `Unlock` +
+`Prompt` on one D-Bus connection; with two `gdbus` calls the prompt object is already gone):
+plain `type` refused and the prompt's field stayed empty. The old code's behaviour was *not*
+re-run against it, since that would be a real wrong-password attempt on the login keyring.
+
+**Merged tapview.py as `handoff --control`.** The original ran until killed; its user's
+`pkill -f tapview` matched the caller's own shell. This session's `pkill -f` on a Chrome
+profile path did exactly the same (exit 144) — use `pgrep -f "[c]hrome/..."` and kill by pid.

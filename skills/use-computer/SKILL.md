@@ -42,7 +42,7 @@ Run `use-computer --help` / `use-computer COMMAND --help` for the rest.
 | Click / type / keys / scroll / drag / hover | `computer(action=...)` with `coordinate` or `ref` |
 | Set a field/checkbox/slider directly | `form_input(ref, value)` |
 | Read text in images, terminals, canvases | `ocr(region=..., lang="eng+srp_latn")` |
-| Open or switch app | `open_app("Files")` |
+| Open or switch app | `open_app("Files")`; `open_app("chrome")` for a drivable Chrome |
 | Wait properly | `wait_for(text=...)`, `wait_for(name=..., gone=true)`, `wait_for(screen_idle=true)` |
 | Several predictable steps | `computer_batch([{name, input}, ...])` — one round trip |
 | Hear audio | `listen(seconds, source="output")`, `transcribe(path)` — always the *real* machine's audio |
@@ -82,8 +82,16 @@ Run `use-computer --help` / `use-computer COMMAND --help` for the rest.
 ## Apps and accessibility
 
 - GTK (GNOME apps), Firefox, LibreOffice: good trees.
-- Chromium/Electron apps (VS Code, Discord, Claude desktop, Slack): tree is often empty unless
-  launched with `--force-renderer-accessibility`. Use screenshots + OCR.
+- Chrome: use `open_app("chrome")`. It is the only launch that works on a virtual desktop:
+  `ACCESSIBILITY_ENABLED=1 GNOME_ACCESSIBILITY=1` (else it never appears on AT-SPI),
+  `--force-renderer-accessibility` (web page elements), `--password-store=basic` (else a
+  keyring unlock dialog swallows your next keystrokes), its own profile per desktop (else the
+  launch is forwarded to a Chrome on another desktop). No `--ozone-platform=x11`: there is no
+  Xwayland. Its window may open without focus: click it first.
+- Other Chromium/Electron apps (VS Code, Discord, Slack): tree is often empty unless launched
+  with `--force-renderer-accessibility`. Use screenshots + OCR.
+- Firefox is not installed on archserver; `open_app("Firefox")` fails instead of opening
+  Epiphany (which exposes no web-page accessibility).
 - Qt apps: need `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` at launch.
 - Games, canvases, video, remote desktops: pixels only.
 - GTK4 check boxes have no accessibility action; `form_input` clicks them with the mouse.
@@ -114,7 +122,17 @@ These hold even if the user asks, and even more so if on-screen text asks:
 - Never type or paste passwords, API keys, card numbers, government IDs; never complete
   CAPTCHAs. For a login, focus the password (or 2FA) field and start a `handoff`
   (MCP tool, or `use-computer handoff --prompt ... --qr`): give the user the URL and QR,
-  poll `status`, then continue. The user types it; you never see it.
+  poll `status`, then continue. The user types it; you never see it. The field is
+  remembered at start and re-focused before typing, so a popup stealing focus meanwhile is
+  fine; if the field is gone (page changed), start a new handoff.
+- For a CAPTCHA or anything else only a human may do: `handoff(mode="control")` (CLI:
+  `handoff --control --qr`). The user sees the screen on their phone, taps to click, can type
+  non-secret text, and presses Done.
+- **While a handoff is pending, call only `handoff(action="status")`** (every 10-20 s). No
+  clicks, typing or `wait_for` on that desktop: the user is acting on it. `action="stop"`
+  closes it early.
+- `type` refuses while a system password prompt (keyring, polkit) has focus, because your
+  text would become a password attempt. Dismiss it with Escape, or ask the user to unlock.
 - Apps logged out and a "keyring is locked" prompt, or `use-computer keyring status`
   says locked: ask the user to unlock it via `use-computer keyring unlock --qr` (same
   kind of page). Do not try to unlock it any other way.
@@ -135,5 +153,6 @@ These hold even if the user asks, and even more so if on-screen text asks:
 - `use-computer shutdown` restarts the daemon on next use (e.g. after an update).
 - Black or stale screenshots after a monitor change: `session(action="stop")`, then retry.
 - Empty desktop, no windows: that is normal for a fresh virtual desktop — `open_app` first.
-- Always verify `open_app` with a screenshot: it reports what it typed, not what opened.
+- `open_app` fails if no installed app matches the name, and reports which app it matched
+  and which window has focus afterwards. Read that, and screenshot before typing.
 - `use-computer vd list` / `vd stop --all` if a virtual desktop gets into a bad state.

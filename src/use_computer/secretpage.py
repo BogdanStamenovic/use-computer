@@ -54,8 +54,12 @@ class Page:
     on_submit: Callable[[str, dict[str, bool]], tuple[bool, str]]
     input_type: str = "password"
     placeholder: str = "Password"
-    # Extra HTML above the form, re-rendered per GET (e.g. a live screenshot).
+    # Extra HTML above the form, re-rendered per GET. Must be fast: it runs inside the GET.
     preface: Callable[[], str] | None = None
+    # A picture shown above the form, fetched by the browser from <token>/shot after the
+    # page has rendered, so a slow capture never holds the page itself. Returns
+    # (bytes, mime). The handoff uses it for the live screenshot.
+    image: Callable[[], tuple[bytes, str]] | None = None
     # name -> (label, default) checkboxes passed to on_submit as flags.
     options: dict[str, tuple[str, bool]] = field(default_factory=dict)
 
@@ -71,7 +75,8 @@ display:grid;place-items:center;min-height:100vh;padding:16px;box-sizing:border-
 main{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:24px;
 width:100%;max-width:520px;box-sizing:border-box}}
 h1{{font-size:18px;margin:0 0 4px}}.where{{color:var(--muted);margin:0 0 12px;font-size:13px}}
-.prompt{{margin:0 0 16px}}img{{width:100%;border:1px solid var(--line);border-radius:8px;margin:0 0 16px}}
+.prompt{{margin:0 0 16px}}img{{width:100%;border:1px solid var(--line);border-radius:8px;margin:0 0 16px;
+min-height:60px;background:var(--bg);color:var(--muted);font-size:13px}}
 input[type=password],input[type=text],button{{width:100%;box-sizing:border-box;font:inherit;padding:10px 12px;border-radius:8px}}
 input[type=password],input[type=text]{{border:1px solid var(--line);background:var(--bg);color:var(--fg);margin-bottom:12px}}
 label{{display:block;font-size:14px;margin:0 0 12px;color:var(--muted)}}
@@ -95,7 +100,8 @@ def _qr(url: str, out: Path) -> str | None:
 
 
 def serve(page: Page, host: str | None = None, port: int = 0, timeout: float = 600.0,
-          qr_path: Path | None = None, log: Callable[[str], None] = _stderr) -> bool:
+          qr_path: Path | None = None, log: Callable[[str], None] = _stderr,
+          stop: threading.Event | None = None) -> bool:
     """Serve the page until a submit succeeds (True), or attempts/time run out (False).
 
     Prints the URL as its first stderr line, `open: <url>`, so a caller running this in
@@ -109,6 +115,10 @@ def serve(page: Page, host: str | None = None, port: int = 0, timeout: float = 6
 
     def form(msg: str = "") -> str:
         pre = page.preface() if page.preface else ""
+        if page.image is not None:
+            # Relative to /<token>, so it resolves to /<token>/shot.
+            pre += (f'<img alt="Loading the current screen of the desktop..." '
+                    f'src="{token}/shot?n={time.monotonic_ns()}">')
         opts = "".join(
             f'<label><input type="checkbox" name="{esc(k)}"{" checked" if d else ""}> {esc(lbl)}</label>'
             for k, (lbl, d) in page.options.items())
@@ -134,8 +144,8 @@ def serve(page: Page, host: str | None = None, port: int = 0, timeout: float = 6
             self.end_headers()
             self.wfile.write(data)
 
-        def _authorized(self) -> bool:
-            if not secrets.compare_digest(self.path.split("?")[0], f"/{token}"):
+        def _authorized(self, sub: str = "") -> bool:
+            if not secrets.compare_digest(self.path.split("?")[0], f"/{token}{sub}"):
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -146,8 +156,25 @@ def serve(page: Page, host: str | None = None, port: int = 0, timeout: float = 6
             return True
 
         def do_GET(self) -> None:
+            if page.image is not None and self.path.split("?")[0].endswith("/shot"):
+                if self._authorized("/shot"):
+                    self._image()
+                return
             if self._authorized():
                 self._send(200, form())
+
+        def _image(self) -> None:
+            try:
+                data, mime = page.image()  # type: ignore[misc]
+                code = 200
+            except Exception as exc:  # the form still works without the picture
+                data, mime, code = f"screenshot unavailable: {exc}".encode(), "text/plain", 503
+            self.send_response(code)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_POST(self) -> None:
             if not self._authorized():
@@ -196,6 +223,10 @@ def serve(page: Page, host: str | None = None, port: int = 0, timeout: float = 6
     end = time.monotonic() + timeout
     try:
         while not state["done"] and time.monotonic() < end:
+            if stop is not None and stop.is_set():
+                log("stopped by the agent; link closed")
+                state["done"] = True
+                break
             time.sleep(0.2)
         time.sleep(0.5)  # let the final response flush before the socket closes
     finally:

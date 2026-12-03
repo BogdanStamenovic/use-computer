@@ -30,6 +30,9 @@ class _ArgumentParser(argparse.ArgumentParser):
         raise _UsageError(message)
 
 
+HANDOFF_PROMPT = "Type the password for the field the agent has focused."
+
+
 def _xy(v: str) -> list[float]:
     try:
         x, y = v.split(",")
@@ -168,12 +171,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("handoff", help="let the user type a login secret into the focused field "
                                         "via a single-use page; the agent never sees it")
-    sp.add_argument("--prompt", default="Type the password for the field the agent has focused.",
+    sp.add_argument("--prompt", default=HANDOFF_PROMPT,
                     help="what the user is asked for, shown on the page")
     sp.add_argument("--visible", action="store_true",
                     help="plain text input (2FA codes) instead of a password box")
     sp.add_argument("--no-enter", action="store_true",
                     help="do not press Enter after typing (default: a ticked checkbox)")
+    sp.add_argument("--control", action="store_true",
+                    help="hand over control instead: the user sees the screen, taps to click, "
+                         "can type non-secret text, and presses Done (CAPTCHAs)")
     _secret_page_args(sp)
 
     sp = sub.add_parser("watch", help="watch a desktop in a window, or in this terminal")
@@ -412,6 +418,14 @@ def _handoff(args: argparse.Namespace, wanted: str | None) -> int:
         finally:
             c.close()
 
+    if args.control:
+        prompt = args.prompt
+        if prompt == HANDOFF_PROMPT:
+            prompt = "Do what the agent asked on the screen below, then press Done."
+        end = handoff.serve_control(prompt, vd.describe(d), call, host=args.host,
+                                    timeout=args.timeout, qr_path=_qr_path(args))
+        print(end)
+        return 0 if end == "done" else 1
     ok = handoff.serve(args.prompt, vd.describe(d), call, host=args.host, timeout=args.timeout,
                        enter=not args.no_enter, visible=args.visible, qr_path=_qr_path(args))
     print("typed" if ok else "not submitted")

@@ -31,6 +31,10 @@ def activate(app):
                   margin_start=40, margin_end=40)
     entry = Gtk.Entry(placeholder_text="type here")
     entry.connect("changed", lambda e: log(ev="text", value=e.get_text()))
+    # A password field, so handoff tests can check what was typed into which field.
+    pw = Gtk.PasswordEntry(placeholder_text="password here")
+    pw.connect("changed", lambda e: log(ev="password", length=len(e.get_text()),
+                                        value=e.get_text()))
     btn = Gtk.Button(label="Press me")
     counter = {"n": 0}
 
@@ -60,7 +64,7 @@ def activate(app):
         ev="key", name=Gdk.keyval_name(kv), ctrl=bool(state & Gdk.ModifierType.CONTROL_MASK),
         shift=bool(state & Gdk.ModifierType.SHIFT_MASK)) and False)
     win.add_controller(keys)
-    for w in (entry, btn, check, Gtk.Label(label="click area below"), area):
+    for w in (entry, pw, btn, check, Gtk.Label(label="click area below"), area):
         box.append(w)
     win.set_child(box)
     win.present()

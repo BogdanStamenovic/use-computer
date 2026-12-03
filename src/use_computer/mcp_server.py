@@ -31,8 +31,11 @@ Batch predictable steps with computer_batch. If a result says control was revoke
 ask the user. Never type passwords, payment or identity data; never solve CAPTCHAs.
 When a site or app needs the user's password or a 2FA code: focus the field, call `handoff`
 with action=start, give the user the URL (and QR image), then poll action=status. The user
-types it on that page and it is typed into the field for you; you never see it. If an app
-says the keyring is locked, the user runs `use-computer keyring unlock` the same way."""
+types it on that page and it is typed into the field for you; you never see it. For a
+CAPTCHA or anything else only a human may do, use handoff mode=control: the user taps on
+the screen from their phone and presses Done. While a handoff is pending, call only
+`handoff status`. If an app says the keyring is locked, the user runs
+`use-computer keyring unlock` the same way."""
 
 mcp = MCPServer("use-computer", instructions=INSTRUCTIONS, version=__version__)
 _client = Client(client_id=f"mcp:{os.getpid()}")
@@ -263,10 +266,15 @@ async def windows(
 @mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
 async def open_app(
     name: Annotated[str, Field(description="App name as it appears in GNOME's search, "
-                               "e.g. 'Firefox', 'Files', 'Settings'")],
+                               "e.g. 'Files', 'Settings', 'Text Editor'; 'chrome' starts "
+                               "Google Chrome with accessibility on")],
 ) -> CallToolResult:
     """Open or switch to an app through the Activities search (Super, type, Enter).
-    Confirm with a screenshot afterwards."""
+
+    Fails, opening nothing, when no installed app matches the name. The result names
+    the app that was matched and the window that has focus afterwards; check them.
+    'chrome' is a preset: Chrome launched so its pages are visible to read_screen/find
+    and without a keyring prompt (the only way it is drivable on a virtual desktop)."""
     try:
         r = await _call("open_app", name=name)
     except UseComputerError as exc:
@@ -283,7 +291,8 @@ async def wait_for(
     gone: Annotated[bool, Field(description="Wait for it to disappear instead")] = False,
     timeout: Annotated[float, Field(ge=0.5, le=120)] = 10,
 ) -> CallToolResult:
-    """Wait for something instead of sleeping. Returns met=true/false."""
+    """Wait for something instead of sleeping. Returns met=true/false.
+    Not while a handoff is pending: poll `handoff status` instead."""
     try:
         r = await _call("wait_for", text=text, name=name, role=role, screen_idle=screen_idle,
                         gone=gone, timeout=timeout)
@@ -429,36 +438,69 @@ async def desktop(
 _handoff: dict[str, Any] = {}
 
 
+def _call_side(op: str, **args: Any) -> dict[str, Any]:
+    """A daemon call on a connection of its own, under this server's lease.
+
+    The handoff page must not share `_client`: its lock is held for the whole of every
+    tool call, so on 2026-12-03 the page's screenshot and typing waited behind the
+    agent's own 120 s wait_for.
+    """
+    c = Client(client_id=_client.client_id, timeout=20.0)
+    try:
+        return c.call(op, **{k: v for k, v in args.items() if v is not None})
+    finally:
+        c.close()
+
+
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False))
 async def handoff(
-    action: Annotated[Literal["start", "status"], Field(
-        description="start = open a single-use page for the user; status = did they submit")],
+    action: Annotated[Literal["start", "status", "stop"], Field(
+        description="start = open a single-use page for the user; status = has the user "
+        "finished; stop = close the page early")],
+    mode: Annotated[Literal["password", "control"], Field(
+        description="password = the user types a secret into the field you focused; "
+        "control = the user sees the screen, taps to click and can type non-secret text, "
+        "then presses Done (CAPTCHAs, anything only a human may do)")] = "password",
     prompt: Annotated[str | None, Field(
-        description="what the user is asked for, e.g. 'Google password for bogdan@...'")] = None,
+        description="what the user is asked to do, e.g. 'Instagram password for polikompas' "
+        "or 'Solve the CAPTCHA, then press Done'")] = None,
     visible: Annotated[bool, Field(
-        description="plain-text box (2FA codes) instead of a password box")] = False,
-    enter: Annotated[bool, Field(description="press Enter after typing")] = True,
+        description="password mode: plain-text box (2FA codes) instead of a password "
+        "box")] = False,
+    enter: Annotated[bool, Field(description="password mode: press Enter after typing")] = True,
 ) -> CallToolResult:
-    """Let the user type a password or code into the focused field without you seeing it.
+    """Hand the desktop to the user through a web page: a password, or tap-to-click control.
 
-    First focus the field (click it). `start` returns a URL (reachable over the tailnet)
-    and a QR code image; pass both to the user, then poll `status` until it says typed,
-    closed or timed out. Typing is refused unless an app's password field (or a text
-    field, with visible=true) has focus.
+    password: first focus the field (click it). The field is remembered at start, and
+    focus is put back on it before typing, so a popup that steals focus meanwhile does
+    not matter; nothing is ever typed into any other element.
+    control: for what you must not do yourself, e.g. a CAPTCHA. The user taps to click
+    and presses Done when finished.
+    `start` returns a URL (reachable over the tailnet) and a QR code image; give both to
+    the user. WHILE A HANDOFF IS PENDING, CALL ONLY `handoff status` (every 10-20 s) until
+    it is no longer pending: do not click, type, or wait_for on that desktop meanwhile,
+    since the user is acting on it. Then take a screenshot and carry on.
     """
     from . import handoff as handoff_mod
-    from . import secretpage, vd
+    from . import vd
 
-    if action == "status":
-        if not _handoff:
+    if action in ("status", "stop"):
+        if "thread" not in _handoff:
             return _error(UseComputerError("no handoff has been started"))
         t = _handoff["thread"]
-        state = ("pending" if t.is_alive() else "typed" if _handoff.get("ok") else
-                 "closed without a successful submit")
+        if action == "stop" and t.is_alive():
+            _handoff["stop"].set()
+            t.join(5)
+        outcome = _handoff.get("outcome")
+        state = ("pending" if t.is_alive() else
+                 {True: "typed", "done": "done: the user handed control back",
+                  "stopped": "stopped", "timeout": "timed out"}.get(
+                      outcome, "closed without a successful submit"))
         log = "\n".join(ln for ln in _handoff["log"] if not ln.startswith(("open:", "\u2588")))
-        return CallToolResult(content=[TextContent(type="text", text=f"{state}\n{log}")])
-    if _handoff and _handoff["thread"].is_alive():
-        return _error(UseComputerError("a handoff is already open; poll status"))
+        return CallToolResult(content=[TextContent(type="text",
+                                                   text=f"{_handoff['mode']}: {state}\n{log}")])
+    if "thread" in _handoff and _handoff["thread"].is_alive():
+        return _error(UseComputerError("a handoff is already open; poll status (or stop it)"))
     try:
         if not _entered:
             _enter_desktop(os.environ.get("USE_COMPUTER_DESKTOP"))
@@ -466,16 +508,30 @@ async def handoff(
             "USE_COMPUTER_DESKTOP", "").casefold() not in vd.REAL_NAMES else None
         lines: list[str] = []
         qr = vd.state_dir() / f"handoff-qr-{os.getpid()}.png"
-        _handoff.clear()
-        _handoff["log"] = lines
-        p = handoff_mod.page(prompt or "Type the password for the field the agent has focused.",
-                             vd.describe(d), _call_sync, enter=enter, visible=visible)
+        stop = threading.Event()
+        h: dict[str, Any] = {"log": lines, "stop": stop, "mode": mode}
+        if mode == "control":
+            text = prompt or "Do what the agent asked on the screen below, then press Done."
 
-        def run() -> None:
-            _handoff["ok"] = secretpage.serve(p, qr_path=qr, log=lines.append)
+            def run() -> None:
+                _handoff["outcome"] = handoff_mod.controlpage.serve(
+                    text, vd.describe(d), _call_side, qr_path=qr, log=lines.append, stop=stop)
+            minutes = 15
+        else:
+            # Builds the page and remembers the focused field; refuses if it is not one.
+            p = await anyio.to_thread.run_sync(lambda: handoff_mod.page(
+                prompt or "Type the password for the field the agent has focused.",
+                vd.describe(d), _call_side, enter=enter, visible=visible))
+
+            def run() -> None:
+                ok = handoff_mod.secretpage.serve(p, qr_path=qr, log=lines.append, stop=stop)
+                _handoff["outcome"] = True if ok else None
+            minutes = 10
 
         t = threading.Thread(target=run, daemon=True)
-        _handoff["thread"] = t
+        h["thread"] = t
+        _handoff.clear()
+        _handoff.update(h)  # only now: a refused start must leave no half-made handoff
         t.start()
         for _ in range(100):
             if lines:
@@ -487,9 +543,11 @@ async def handoff(
         await anyio.sleep(0.3)  # the QR file is written right after the URL line
     except UseComputerError as exc:
         return _error(exc)
+    extra = "single use, 5 tries" if mode == "password" else "ends when the user presses Done"
     blocks: list[Any] = [TextContent(type="text", text=(
-        f"Give the user this link (single use, 10 min, 5 tries): {url}\n"
-        f"QR image: {qr if qr.exists() else 'unavailable'}"))]
+        f"Give the user this link ({extra}, {minutes} min): {url}\n"
+        f"QR image: {qr if qr.exists() else 'unavailable'}\n"
+        "Until `handoff status` stops saying pending, call nothing else on this desktop."))]
     if qr.exists():
         blocks.append(ImageContent(type="image", data=base64.b64encode(qr.read_bytes()).decode(),
                                    mime_type="image/png"))
