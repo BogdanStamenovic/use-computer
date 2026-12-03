@@ -216,3 +216,12 @@ re-run against it, since that would be a real wrong-password attempt on the logi
 **Merged tapview.py as `handoff --control`.** The original ran until killed; its user's
 `pkill -f tapview` matched the caller's own shell. This session's `pkill -f` on a Chrome
 profile path did exactly the same (exit 144) — use `pgrep -f "[c]hrome/..."` and kill by pid.
+
+**Found while verifying the update: PipeWire links chained through another desktop.**
+`vd_shell.sh` linked the new desktop's `pipewire-0` to `$XDG_RUNTIME_DIR/pipewire-0` of the
+process starting it. Started from a process already pointed at a virtual desktop (an MCP
+server inside `agent`, or a CLI call with `--desktop`), that is the *other desktop's* link,
+and it dies when that desktop is reaped: every later capture fails with "Couldn't connect
+pipewire context". At the time, `polikompas` linked through `agent`'s runtime dir. The
+script now links the final target (`readlink -f`, falling back to `/run/user/UID`). Chain test:
+start `ucfix2` with `XDG_RUNTIME_DIR` pointing at `ucfix`, stop `ucfix`, screenshot `ucfix2`: ok.

@@ -43,8 +43,15 @@ registry=$(find_helper at-spi2-registryd) || { echo "at-spi2-registryd not found
 
 mkdir -p "$rt"
 chmod 700 "$rt"
+# Link the sockets' final target, never another virtual desktop's link: when this is
+# started from a process already pointed at a virtual desktop, $real_rt is THAT desktop's
+# runtime dir, and a link through it dies with it ("Couldn't connect pipewire context" on
+# every capture; found 2026-12-03 with polikompas chained through agent).
 for s in pipewire-0 pipewire-0-manager; do
-  if [ -e "$real_rt/$s" ] && [ ! -e "$rt/$s" ]; then ln -s "$real_rt/$s" "$rt/$s"; fi
+  [ -e "$rt/$s" ] && continue
+  for cand in "$real_rt/$s" "/run/user/$(id -u)/$s"; do
+    if [ -e "$cand" ]; then ln -s "$(readlink -f "$cand")" "$rt/$s"; break; fi
+  done
 done
 
 unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
