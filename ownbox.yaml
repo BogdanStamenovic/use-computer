@@ -14,3 +14,8 @@ install:
 command:
   linux: .venv/bin/use-computer
 skill: skills/use-computer
+
+dependencies:
+  - python
+  - tesseract
+  - uv
